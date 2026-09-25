@@ -181,6 +181,10 @@ export default function Editor({
   const hoverRafRef = useRef(null);
   const lastMousePosRef = useRef({ x: 0, y: 0 });
 
+  const isResizingRef = useRef(false);
+  const resizeEndTimerRef = useRef(null);
+  const layoutDirtyRef = useRef(false);
+
   const resetIdle = useCallback(() => {
     setIsIdle(false);
     if (idleTimerRef.current) {
@@ -192,6 +196,11 @@ export default function Editor({
   }, []);
 
   const updateCaretPosition = useCallback((motionHint = 'type') => {
+    if (isResizingRef.current) {
+      layoutDirtyRef.current = true;
+      return;
+    }
+
     if (!editorRef.current || !containerRef.current) return;
 
     if (document.activeElement !== editorRef.current) {
@@ -325,6 +334,11 @@ export default function Editor({
   }, [resetIdle]);
 
   const computeMarkers = useCallback(() => {
+    if (isResizingRef.current) {
+      layoutDirtyRef.current = true;
+      return;
+    }
+
     if (!editorRef.current || !containerRef.current || !harperIssues || harperIssues.length === 0) {
       setMarkers((prev) => (prev.length === 0 ? prev : []));
       return;
@@ -428,6 +442,10 @@ export default function Editor({
         // Height changes (from window resize or min-height) never reflow text.
         if (Math.abs(newWidth - lastContainerWidthRef.current) >= 1) {
           lastContainerWidthRef.current = newWidth;
+          if (isResizingRef.current) {
+            layoutDirtyRef.current = true;
+            return;
+          }
           scheduleLayoutRefresh();
         }
       }
@@ -471,6 +489,10 @@ export default function Editor({
       if (contentSyncTimerRef.current) {
         clearTimeout(contentSyncTimerRef.current);
         contentSyncTimerRef.current = null;
+      }
+      if (resizeEndTimerRef.current) {
+        clearTimeout(resizeEndTimerRef.current);
+        resizeEndTimerRef.current = null;
       }
     };
   }, []);
@@ -528,8 +550,31 @@ export default function Editor({
     };
     const handleResize = () => {
       // Dismiss hover popover during window resize.
-      // Container width changes are tracked by ResizeObserver.
       setHoveredData((prev) => (prev ? null : null));
+
+      // Mark active resize state so expensive geometry calculations are suppressed
+      isResizingRef.current = true;
+      layoutDirtyRef.current = true;
+
+      if (resizeEndTimerRef.current) {
+        clearTimeout(resizeEndTimerRef.current);
+      }
+
+      // Settling delay: when resize activity ceases, execute one final geometry refresh
+      resizeEndTimerRef.current = setTimeout(() => {
+        resizeEndTimerRef.current = null;
+        isResizingRef.current = false;
+
+        if (layoutDirtyRef.current) {
+          layoutDirtyRef.current = false;
+          requestAnimationFrame(() => {
+            computeMarkersRef.current();
+            if (editorRef.current && document.activeElement === editorRef.current) {
+              triggerCaretRef.current('big');
+            }
+          });
+        }
+      }, 100);
     };
 
     scrollContainer.addEventListener('scroll', handleScroll, { passive: true });
@@ -542,6 +587,13 @@ export default function Editor({
   }, []);
 
   const processHoverHitTest = useCallback((mouseX, mouseY) => {
+    if (isResizingRef.current) {
+      if (hoveredData && !isOverTooltipRef.current) {
+        setHoveredData(null);
+      }
+      return;
+    }
+
     if (!harperIssues || harperIssues.length === 0 || !editorRef.current || !containerRef.current) {
       if (hoveredData && !isOverTooltipRef.current) {
         setHoveredData(null);
