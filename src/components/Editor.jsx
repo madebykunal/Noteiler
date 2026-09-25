@@ -1,53 +1,103 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { countWords } from '../utils/stats';
 
-function getRangeForOffsets(root, start, end) {
-  try {
-    const range = document.createRange();
-    let currentPos = 0;
-    let startSet = false;
-    let endSet = false;
+function getIndexedTextNodes(root) {
+  if (!root) return [];
+  const entries = [];
+  let currentPos = 0;
 
-    function walk(node) {
-      if (endSet) return;
-      if (node.nodeType === Node.TEXT_NODE) {
-        const len = node.nodeValue.length;
-        if (!startSet && currentPos + len >= start) {
-          range.setStart(node, Math.max(0, start - currentPos));
-          startSet = true;
-        }
-        if (startSet && currentPos + len >= end) {
-          range.setEnd(node, Math.min(len, end - currentPos));
-          endSet = true;
-          return;
-        }
-        currentPos += len;
-      } else if (node.nodeName === 'BR') {
-        if (!startSet && currentPos >= start) {
-          range.setStartBefore(node);
-          startSet = true;
-        }
-        if (startSet && currentPos >= end) {
-          range.setEndBefore(node);
-          endSet = true;
-          return;
-        }
-        currentPos += 1;
-      } else {
-        const children = node.childNodes;
-        for (let i = 0; i < children.length; i++) {
-          walk(children[i]);
-          if (endSet) return;
-        }
+  function walk(node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = node.nodeValue.length;
+      entries.push({
+        node,
+        isText: true,
+        start: currentPos,
+        end: currentPos + len,
+        length: len
+      });
+      currentPos += len;
+    } else if (node.nodeName === 'BR') {
+      entries.push({
+        node,
+        isText: false,
+        start: currentPos,
+        end: currentPos + 1,
+        length: 1
+      });
+      currentPos += 1;
+    } else {
+      const children = node.childNodes;
+      for (let i = 0; i < children.length; i++) {
+        walk(children[i]);
       }
     }
+  }
 
-    walk(root);
-    if (startSet && endSet) {
+  walk(root);
+  return entries;
+}
+
+function setRangeFromIndexedNodes(range, entries, start, end) {
+  let startSet = false;
+  let endSet = false;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+
+    if (!startSet && entry.end >= start) {
+      if (entry.isText) {
+        range.setStart(entry.node, Math.max(0, start - entry.start));
+      } else {
+        range.setStartBefore(entry.node);
+      }
+      startSet = true;
+    }
+
+    if (startSet && entry.end >= end) {
+      if (entry.isText) {
+        range.setEnd(entry.node, Math.min(entry.length, end - entry.start));
+      } else {
+        range.setEndBefore(entry.node);
+      }
+      endSet = true;
+      break;
+    }
+  }
+
+  return startSet && endSet;
+}
+
+function getRangeForOffsets(root, start, end) {
+  try {
+    const entries = getIndexedTextNodes(root);
+    const range = document.createRange();
+    if (setRangeFromIndexedNodes(range, entries, start, end)) {
       return range;
     }
   } catch {}
   return null;
+}
+
+function areMarkersEqual(prev, next) {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      Math.abs(a.x - b.x) > 0.5 ||
+      Math.abs(a.y - b.y) > 0.5 ||
+      Math.abs(a.width - b.width) > 0.5 ||
+      Math.abs(a.height - b.height) > 0.5 ||
+      a.issue !== b.issue
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function getCharOffsetFromPoint(editorEl, x, y) {
@@ -231,19 +281,31 @@ export default function Editor({
     }
 
     const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const prevPos = prevPosRef.current;
 
-    if (prefersReduced || !prevPosRef.current) {
+    if (prefersReduced || !prevPos) {
       setTransitionDuration(0);
     } else {
-      const dx = Math.abs(x - prevPosRef.current.x);
-      const dy = Math.abs(y - prevPosRef.current.y);
+      const dx = Math.abs(x - prevPos.x);
+      const dy = Math.abs(y - prevPos.y);
       const isBigJump = motionHint === 'big' || dy > 6 || dx > 40;
       setTransitionDuration(isBigJump ? 200 : 100);
     }
 
     prevPosRef.current = { x, y };
-    setCaretPos({ x, y, height });
-    setIsVisible(true);
+
+    setCaretPos((prev) => {
+      if (
+        prev &&
+        Math.abs(prev.x - x) < 0.25 &&
+        Math.abs(prev.y - y) < 0.25 &&
+        Math.abs(prev.height - height) < 0.25
+      ) {
+        return prev;
+      }
+      return { x, y, height };
+    });
+    setIsVisible((prev) => (prev ? prev : true));
   }, [onSelectionChange]);
 
   const updateCaretRef = useRef(updateCaretPosition);
@@ -264,33 +326,43 @@ export default function Editor({
 
   const computeMarkers = useCallback(() => {
     if (!editorRef.current || !containerRef.current || !harperIssues || harperIssues.length === 0) {
-      setMarkers([]);
+      setMarkers((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
     const containerRect = containerRef.current.getBoundingClientRect();
+    const entries = getIndexedTextNodes(editorRef.current);
+    if (entries.length === 0) {
+      setMarkers((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+
+    const range = document.createRange();
     const list = [];
 
     for (const issue of harperIssues) {
-      const range = getRangeForOffsets(editorRef.current, issue.start, issue.end);
-      if (!range) continue;
+      try {
+        if (!setRangeFromIndexedNodes(range, entries, issue.start, issue.end)) {
+          continue;
+        }
 
-      const rects = range.getClientRects();
-      for (let i = 0; i < rects.length; i++) {
-        const r = rects[i];
-        if (r.width === 0 || r.height === 0) continue;
-        list.push({
-          id: `${issue.id}-${i}`,
-          issue,
-          x: r.left - containerRect.left,
-          y: r.top - containerRect.top,
-          width: r.width,
-          height: r.height
-        });
-      }
+        const rects = range.getClientRects();
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.width === 0 || r.height === 0) continue;
+          list.push({
+            id: `${issue.id}-${i}`,
+            issue,
+            x: r.left - containerRect.left,
+            y: r.top - containerRect.top,
+            width: r.width,
+            height: r.height
+          });
+        }
+      } catch {}
     }
 
-    setMarkers(list);
+    setMarkers((prev) => (areMarkersEqual(prev, list) ? prev : list));
   }, [harperIssues]);
 
   useEffect(() => {
@@ -313,9 +385,11 @@ export default function Editor({
     }
     layoutRefreshTimerRef.current = setTimeout(() => {
       layoutRefreshTimerRef.current = null;
-      computeMarkersRef.current();
-      triggerCaretRef.current('big');
-    }, 100);
+      requestAnimationFrame(() => {
+        computeMarkersRef.current();
+        triggerCaretRef.current('big');
+      });
+    }, 120);
   }, []);
 
   const flushContentSync = useCallback(() => {
@@ -340,11 +414,25 @@ export default function Editor({
     }, 75);
   }, [onChange]);
 
+  const lastContainerWidthRef = useRef(0);
+
   useEffect(() => {
     if (!containerRef.current) return;
-    const observer = new ResizeObserver(() => {
-      scheduleLayoutRefresh();
+
+    lastContainerWidthRef.current = Math.round(containerRef.current.getBoundingClientRect().width);
+
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const newWidth = Math.round(entry.contentRect.width);
+        // Only trigger layout refresh if container width actually changed by >= 1px.
+        // Height changes (from window resize or min-height) never reflow text.
+        if (Math.abs(newWidth - lastContainerWidthRef.current) >= 1) {
+          lastContainerWidthRef.current = newWidth;
+          scheduleLayoutRefresh();
+        }
+      }
     });
+
     observer.observe(containerRef.current);
     return () => observer.disconnect();
   }, [scheduleLayoutRefresh]);
@@ -434,12 +522,14 @@ export default function Editor({
   useEffect(() => {
     const scrollContainer = containerRef.current?.closest('.editor-pane') || window;
     const handleScroll = () => {
-      triggerCaretRef.current('type');
-      setHoveredData(null);
+      // Dismiss hover popover when scrolling.
+      // Custom caret is an absolute child of editor-container and already scrolls natively on the compositor.
+      setHoveredData((prev) => (prev ? null : null));
     };
     const handleResize = () => {
-      setHoveredData(null);
-      scheduleLayoutRefresh();
+      // Dismiss hover popover during window resize.
+      // Container width changes are tracked by ResizeObserver.
+      setHoveredData((prev) => (prev ? null : null));
     };
 
     scrollContainer.addEventListener('scroll', handleScroll, { passive: true });
@@ -449,7 +539,7 @@ export default function Editor({
       scrollContainer.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', handleResize);
     };
-  }, [scheduleLayoutRefresh]);
+  }, []);
 
   const processHoverHitTest = useCallback((mouseX, mouseY) => {
     if (!harperIssues || harperIssues.length === 0 || !editorRef.current || !containerRef.current) {
