@@ -154,8 +154,7 @@ export default function Editor({
   onChange,
   onSelectionChange,
   harperIssues = [],
-  onApplyHarperSuggestion,
-  isSidebarOpen = false
+  onApplyHarperSuggestion
 }) {
   const editorRef = useRef(null);
   const containerRef = useRef(null);
@@ -462,7 +461,7 @@ export default function Editor({
       triggerCaretRef.current('big');
     }, 240);
     return () => clearTimeout(timer);
-  }, [isSidebarOpen, scheduleLayoutRefresh]);
+  }, [scheduleLayoutRefresh]);
 
   useEffect(() => {
     return () => {

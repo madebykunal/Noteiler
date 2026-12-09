@@ -16,7 +16,7 @@ A calm, minimal, distraction-free writing and document editor with an eye-soothi
 - React 19
 - Vite
 - Vanilla CSS
-- jsPDF & html2canvas (lazy loaded)
+- Harper (offline grammar checking via WebAssembly)
 
 ## Development
 

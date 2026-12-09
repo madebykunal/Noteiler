@@ -16,8 +16,3 @@ export function countWords(text = '') {
   return count;
 }
 
-export function calculateStats(text = '') {
-  return {
-    words: countWords(text)
-  };
-}
