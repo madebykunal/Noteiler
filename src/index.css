@@ -118,7 +118,8 @@ textarea {
   }
   
   .app-header,
-  .toast {
+  .toast,
+  .settings-overlay {
     display: none !important;
   }
 

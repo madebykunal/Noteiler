@@ -1,9 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import Header from './components/Header';
 import Editor from './components/Editor';
+import SettingsModal from './components/SettingsModal';
 import { countWords } from './utils/stats';
 import { exportAsMarkdown, exportAsPDF, exportAsPlainText } from './utils/export';
 import { lintText, applySuggestion } from './utils/harper';
+import { analyzeWriting, mergeIssues, recordWriting, findHabits, clearProfile } from './humanize';
+import { loadSettings, saveSettings } from './utils/settings';
 import './App.css';
 
 const STORAGE_KEY = 'noteiler_doc';
@@ -29,6 +32,8 @@ export default function App() {
   const [selectedWords, setSelectedWords] = useState(0);
   const [harperIssues, setHarperIssues] = useState([]);
   const [toast, setToast] = useState(null);
+  const [settings, setSettings] = useState(loadSettings);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const docRef = useRef(doc);
   const toastTimerRef = useRef(null);
@@ -58,6 +63,13 @@ export default function App() {
 
   useEffect(() => () => clearTimeout(toastTimerRef.current), []);
 
+  useEffect(() => {
+    saveSettings(settings);
+  }, [settings]);
+
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+
   const showToast = useCallback((message) => {
     clearTimeout(toastTimerRef.current);
     setToast(message);
@@ -71,11 +83,17 @@ export default function App() {
     const text = doc.content;
     const timer = setTimeout(async () => {
       const requestId = ++harperRequestRef.current;
-      const issues = text && text.trim() ? await lintText(text) : [];
-      if (requestId === harperRequestRef.current) setHarperIssues(issues);
+      if (!text || !text.trim()) {
+        if (requestId === harperRequestRef.current) setHarperIssues([]);
+        return;
+      }
+      const grammar = settings.grammar ? await lintText(text) : [];
+      if (requestId !== harperRequestRef.current) return;
+      const habits = settings.habits ? findHabits(recordWriting(text)) : undefined;
+      setHarperIssues(mergeIssues(grammar, analyzeWriting(text, settings, habits)));
     }, 750);
     return () => clearTimeout(timer);
-  }, [doc.content]);
+  }, [doc.content, settings]);
 
   const handleApplyHarperSuggestion = useCallback((issue, suggestion) => {
     handleContentChange(applySuggestion(docRef.current.content, issue, suggestion));
@@ -95,7 +113,7 @@ export default function App() {
 
   return (
     <div className="app-container">
-      <Header words={words} selectedWords={selectedWords} onExport={handleExport} />
+      <Header words={words} selectedWords={selectedWords} onExport={handleExport} onOpenSettings={openSettings} />
 
       <main className="editor-pane" aria-label="Writing area">
         <Editor
@@ -109,6 +127,15 @@ export default function App() {
           onApplyHarperSuggestion={handleApplyHarperSuggestion}
         />
       </main>
+
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          onChange={setSettings}
+          onClearHistory={clearProfile}
+          onClose={closeSettings}
+        />
+      )}
 
       {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
     </div>

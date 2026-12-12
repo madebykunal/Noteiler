@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import { countWords } from '../utils/stats';
 
 function getIndexedTextNodes(root) {
@@ -100,6 +100,47 @@ function areMarkersEqual(prev, next) {
   return true;
 }
 
+function nodeTextLength(n) {
+  if (n.nodeType === Node.TEXT_NODE) return n.nodeValue.length;
+  if (n.nodeName === 'BR') return 1;
+  let total = 0;
+  for (let i = 0; i < n.childNodes.length; i++) total += nodeTextLength(n.childNodes[i]);
+  return total;
+}
+
+// Converts a DOM position (node + offset) into a character offset within root.
+function offsetFromPosition(root, node, offset) {
+  let total = 0;
+  let found = false;
+
+  function walk(n) {
+    if (n === node) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        total += offset;
+      } else {
+        for (let i = 0; i < offset && i < n.childNodes.length; i++) {
+          total += nodeTextLength(n.childNodes[i]);
+        }
+      }
+      found = true;
+      return true;
+    }
+    if (n.nodeType === Node.TEXT_NODE) {
+      total += n.nodeValue.length;
+    } else if (n.nodeName === 'BR') {
+      total += 1;
+    } else {
+      for (let i = 0; i < n.childNodes.length; i++) {
+        if (walk(n.childNodes[i])) return true;
+      }
+    }
+    return false;
+  }
+
+  walk(root);
+  return found ? total : -1;
+}
+
 function getCharOffsetFromPoint(editorEl, x, y) {
   let node = null;
   let offset = 0;
@@ -119,32 +160,57 @@ function getCharOffsetFromPoint(editorEl, x, y) {
   }
 
   if (!node || !editorEl.contains(node)) return -1;
-
-  let currentOffset = 0;
-  let found = false;
-
-  function walk(n) {
-    if (found) return true;
-    if (n === node) {
-      currentOffset += offset;
-      found = true;
-      return true;
-    }
-    if (n.nodeType === Node.TEXT_NODE) {
-      currentOffset += n.nodeValue.length;
-    } else if (n.nodeName === 'BR') {
-      currentOffset += 1;
-    } else {
-      for (let i = 0; i < n.childNodes.length; i++) {
-        if (walk(n.childNodes[i])) return true;
-      }
-    }
-    return false;
-  }
-
-  walk(editorEl);
-  return found ? currentOffset : -1;
+  return offsetFromPosition(editorEl, node, offset);
 }
+
+function getSelectionOffsets(root) {
+  const sel = window.getSelection();
+  if (!root || !sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  const start = offsetFromPosition(root, range.startContainer, range.startOffset);
+  const end = offsetFromPosition(root, range.endContainer, range.endOffset);
+  if (start < 0 || end < 0) return null;
+  return { start, end };
+}
+
+function setSelectionOffsets(root, start, end) {
+  const sel = window.getSelection();
+  if (!sel) return null;
+  let range = getRangeForOffsets(root, start, end);
+  if (!range) {
+    range = document.createRange();
+    range.selectNodeContents(root);
+    range.collapse(start <= 0);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
+  return range;
+}
+
+// Index of the first differing char from the end, used to place the caret
+// after an externally applied change (e.g. a suggestion chip).
+function changedRegionEnd(before, after) {
+  let prefix = 0;
+  const max = Math.min(before.length, after.length);
+  while (prefix < max && before[prefix] === after[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < max - prefix &&
+    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+  ) suffix++;
+  return after.length - suffix;
+}
+
+function inputKind(inputType) {
+  if (!inputType) return 'other';
+  if (inputType === 'insertText' || inputType === 'insertReplacementText' || inputType === 'insertCompositionText') return 'insert';
+  if (inputType.startsWith('delete') && inputType !== 'deleteByCut' && inputType !== 'deleteByDrag') return 'delete';
+  return 'other';
+}
+
+const HISTORY_LIMIT = 500;
+const HISTORY_GROUP_GAP_MS = 1000;
 
 export default function Editor({
   docId,
@@ -183,6 +249,7 @@ export default function Editor({
   const isResizingRef = useRef(false);
   const resizeEndTimerRef = useRef(null);
   const layoutDirtyRef = useRef(false);
+
 
   const resetIdle = useCallback(() => {
     setIsIdle(false);
@@ -392,6 +459,147 @@ export default function Editor({
     triggerCaretRef.current = triggerCaretUpdate;
   });
 
+  const tooltipRef = useRef(null);
+  const onChangeRef = useRef(onChange);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  });
+
+  // Own undo/redo history. The browser's native stack is unreliable here: the
+  // editor's text is rewritten programmatically (doc load, suggestion chips)
+  // and the caret measurement inserts temporary nodes, both of which wipe or
+  // desync the native stack, so Cmd+Z silently did nothing.
+  const historyRef = useRef({ stack: [], index: -1, lastKind: null, lastTime: 0, groupSize: 0 });
+
+  const resetHistory = useCallback((text) => {
+    const len = (text || '').length;
+    historyRef.current = {
+      stack: [{ text: text || '', start: len, end: len }],
+      index: 0,
+      lastKind: null,
+      lastTime: 0,
+      groupSize: 0
+    };
+  }, []);
+
+  // Commits the editor's live state as a history entry if it differs from the
+  // current entry. Any redo entries are discarded since a new edit is starting.
+  const commitHistory = useCallback(() => {
+    const el = editorRef.current;
+    if (!el) return;
+    const h = historyRef.current;
+    const text = el.innerText;
+    const sel = getSelectionOffsets(el);
+
+    if (h.index < 0) {
+      resetHistory(text);
+      if (sel) Object.assign(historyRef.current.stack[0], sel);
+      return;
+    }
+
+    h.stack.length = h.index + 1;
+    const current = h.stack[h.index];
+    if (current.text === text) {
+      if (sel) {
+        current.start = sel.start;
+        current.end = sel.end;
+      }
+      return;
+    }
+
+    const entry = sel
+      ? { text, start: sel.start, end: sel.end }
+      : { text, start: text.length, end: text.length };
+    h.stack.push(entry);
+    h.index++;
+    if (h.stack.length > HISTORY_LIMIT) {
+      h.stack.shift();
+      h.index--;
+    }
+  }, [resetHistory]);
+
+  // Called before every edit. Starts a new undo group when the kind of edit
+  // changes, after a pause, or when a typing run gets long.
+  const beginEdit = useCallback((kind, data) => {
+    const h = historyRef.current;
+    const now = Date.now();
+    const isSpace = typeof data === 'string' && /^\s+$/.test(data);
+    const startsGroup =
+      kind === 'other' ||
+      kind !== h.lastKind ||
+      now - h.lastTime > HISTORY_GROUP_GAP_MS ||
+      h.groupSize >= 60 ||
+      (kind === 'insert' && isSpace && h.groupSize >= 20);
+
+    if (startsGroup) {
+      commitHistory();
+      h.groupSize = 0;
+    }
+    h.lastKind = kind;
+    h.lastTime = now;
+    h.groupSize++;
+  }, [commitHistory]);
+
+  const breakHistoryGroup = useCallback(() => {
+    historyRef.current.lastKind = null;
+  }, []);
+
+  const applyHistoryEntry = useCallback((entry) => {
+    const el = editorRef.current;
+    if (!el) return;
+
+    if (contentSyncTimerRef.current) {
+      clearTimeout(contentSyncTimerRef.current);
+      contentSyncTimerRef.current = null;
+    }
+
+    el.innerText = entry.text;
+    if (document.activeElement !== el) el.focus({ preventScroll: true });
+    const range = setSelectionOffsets(el, entry.start, entry.end);
+
+    // Keep the restored caret on screen.
+    const pane = containerRef.current?.closest('.editor-pane');
+    if (range && pane) {
+      const r = range.getBoundingClientRect();
+      const paneRect = pane.getBoundingClientRect();
+      if (r.top !== 0 || r.bottom !== 0) {
+        if (r.top < paneRect.top + 40) {
+          pane.scrollTop -= paneRect.top + 40 - r.top;
+        } else if (r.bottom > paneRect.bottom - 40) {
+          pane.scrollTop += r.bottom - (paneRect.bottom - 40);
+        }
+      }
+    }
+
+    setHoveredData(null);
+    if (onChangeRef.current) onChangeRef.current(entry.text);
+    triggerCaretRef.current('big');
+  }, []);
+
+  const undo = useCallback(() => {
+    commitHistory();
+    const h = historyRef.current;
+    h.lastKind = null;
+    if (h.index <= 0) return;
+    h.index--;
+    applyHistoryEntry(h.stack[h.index]);
+  }, [commitHistory, applyHistoryEntry]);
+
+  const redo = useCallback(() => {
+    const el = editorRef.current;
+    const h = historyRef.current;
+    if (!el || h.index < 0) return;
+    // Edited since the last undo: the redo branch is gone.
+    if (el.innerText !== h.stack[h.index].text) {
+      commitHistory();
+      return;
+    }
+    h.lastKind = null;
+    if (h.index >= h.stack.length - 1) return;
+    h.index++;
+    applyHistoryEntry(h.stack[h.index]);
+  }, [commitHistory, applyHistoryEntry]);
+
   const scheduleLayoutRefresh = useCallback(() => {
     if (layoutRefreshTimerRef.current) {
       clearTimeout(layoutRefreshTimerRef.current);
@@ -516,14 +724,77 @@ export default function Editor({
         flushContentSync();
         currentDocIdRef.current = docId;
         editorRef.current.innerText = content || '';
+        resetHistory(content);
         setIsVisible(false);
         setHoveredData(null);
       } else if (document.activeElement !== editorRef.current && editorRef.current.innerText !== content) {
-        editorRef.current.innerText = content || '';
+        const next = content || '';
+        if (historyRef.current.index < 0) {
+          editorRef.current.innerText = next;
+          resetHistory(next);
+        } else {
+          // External edit (e.g. a suggestion chip): record it so it can be undone.
+          const before = editorRef.current.innerText;
+          commitHistory();
+          editorRef.current.innerText = next;
+          const caret = changedRegionEnd(before, next);
+          const h = historyRef.current;
+          h.stack.length = h.index + 1;
+          h.stack.push({ text: next, start: caret, end: caret });
+          h.index++;
+          h.lastKind = null;
+        }
         triggerCaretRef.current('big');
       }
     }
-  }, [docId, content, flushContentSync]);
+  }, [docId, content, flushContentSync, resetHistory, commitHistory]);
+
+  // Cmd/Ctrl+Z, Cmd+Shift+Z and Ctrl+Y. Listening on window also covers the
+  // case where focus moved off the editor after clicking a suggestion chip.
+  useEffect(() => {
+    const handleKey = (e) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      const isUndo = key === 'z' && !e.shiftKey;
+      const isRedo = (key === 'z' && e.shiftKey) || (key === 'y' && e.ctrlKey && !e.metaKey);
+      if (!isUndo && !isRedo) return;
+
+      const active = document.activeElement;
+      const editor = editorRef.current;
+      if (!editor) return;
+      const editorOwnsUndo = active === editor || !active || active === document.body || editor.contains(active) ||
+        (tooltipRef.current && tooltipRef.current.contains(active));
+      if (!editorOwnsUndo) return; // e.g. the title input keeps its native undo
+
+      e.preventDefault();
+      if (isUndo) undo();
+      else redo();
+    };
+
+    // Edit menu > Undo/Redo arrives as beforeinput rather than a keydown.
+    // Every other beforeinput marks the start of an edit for grouping.
+    const editor = editorRef.current;
+    const handleBeforeInput = (e) => {
+      if (e.inputType === 'historyUndo') {
+        e.preventDefault();
+        undo();
+        return;
+      }
+      if (e.inputType === 'historyRedo') {
+        e.preventDefault();
+        redo();
+        return;
+      }
+      beginEdit(inputKind(e.inputType), e.data);
+    };
+
+    window.addEventListener('keydown', handleKey, true);
+    editor?.addEventListener('beforeinput', handleBeforeInput);
+    return () => {
+      window.removeEventListener('keydown', handleKey, true);
+      editor?.removeEventListener('beforeinput', handleBeforeInput);
+    };
+  }, [undo, redo, beginEdit]);
 
   useEffect(() => {
     const handleSelectionChange = () => {
@@ -641,6 +912,7 @@ export default function Editor({
         issue: targetIssue,
         x: Math.max(10, rect.left - containerRect.left),
         y: rect.bottom - containerRect.top + 3,
+        wordTop: rect.top - containerRect.top,
         width: rect.width
       });
     } else if (!isOverTooltipRef.current) {
@@ -655,7 +927,40 @@ export default function Editor({
     }
   }, [harperIssues, hoveredData, markers]);
 
+  // Keep the popover inside the visible part of the scroll pane: flip it above
+  // the word when there isn't room below, and pull it left at the right edge.
+  // Runs before paint, so the popover never flashes in the clipped spot.
+  useLayoutEffect(() => {
+    const tip = tooltipRef.current;
+    const container = containerRef.current;
+    if (!hoveredData || !tip || !container) return;
+
+    const pane = container.closest('.editor-pane');
+    const containerRect = container.getBoundingClientRect();
+    const paneRect = pane ? pane.getBoundingClientRect() : { top: 0, bottom: window.innerHeight, right: window.innerWidth };
+    const visibleTop = Math.max(paneRect.top, 0) + 6;
+    const visibleBottom = Math.min(paneRect.bottom, window.innerHeight) - 8;
+    const visibleRight = Math.min(paneRect.right, window.innerWidth) - 8;
+    const h = tip.offsetHeight;
+    const w = tip.offsetWidth;
+
+    let y = hoveredData.y;
+    const aboveY = hoveredData.wordTop - 3 - h;
+    const fitsBelow = containerRect.top + y + h <= visibleBottom;
+    const fitsAbove = containerRect.top + aboveY >= visibleTop;
+    if (!fitsBelow && fitsAbove) y = aboveY;
+
+    let x = hoveredData.x;
+    const overflowRight = containerRect.left + x + w - visibleRight;
+    if (overflowRight > 0) x = Math.max(4, x - overflowRight);
+
+    tip.style.top = `${y}px`;
+    tip.style.left = `${x}px`;
+  }, [hoveredData]);
+
   const handleMouseMove = (e) => {
+    // While the pointer is on the popover, don't hit-test the text under it.
+    if (isOverTooltipRef.current) return;
     if (!harperIssues || harperIssues.length === 0) {
       if (hoveredData && !isOverTooltipRef.current) {
         setHoveredData(null);
@@ -687,10 +992,15 @@ export default function Editor({
 
     if (e.key === 'Tab') {
       e.preventDefault();
+      beginEdit('other');
       document.execCommand('insertText', false, '  ');
       scheduleContentSync();
       triggerCaretUpdate('type');
       return;
+    }
+
+    if (e.key.startsWith('Arrow') || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End') {
+      breakHistoryGroup();
     }
 
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End' || e.key === 'Enter') {
@@ -710,6 +1020,7 @@ export default function Editor({
     setHoveredData(null);
     e.preventDefault();
     const text = e.clipboardData.getData('text/plain');
+    beginEdit('other');
     document.execCommand('insertText', false, text);
     flushContentSync();
     if (onChange && editorRef.current) {
@@ -788,6 +1099,7 @@ export default function Editor({
 
       {hoveredData && (
         <div
+          ref={tooltipRef}
           className="harper-word-tooltip"
           style={{
             left: `${hoveredData.x}px`,
@@ -827,7 +1139,7 @@ export default function Editor({
                     isOverTooltipRef.current = false;
                   }}
                 >
-                  {suggestion === '' ? '(remove)' : suggestion}
+                  {suggestion === '' ? '(remove)' : suggestion.trim() === '' ? '(space)' : suggestion.trim()}
                 </button>
               ))}
             </div>
@@ -860,7 +1172,10 @@ export default function Editor({
         onInput={handleInput}
         onKeyDown={handleKeyDown}
         onKeyUp={() => triggerCaretUpdate('type')}
-        onMouseDown={resetIdle}
+        onMouseDown={() => {
+          resetIdle();
+          breakHistoryGroup();
+        }}
         onMouseUp={() => triggerCaretUpdate('big')}
         onFocus={handleFocus}
         onBlur={handleBlur}
