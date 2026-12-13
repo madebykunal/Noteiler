@@ -11,6 +11,12 @@ A calm, minimal, distraction-free writing and document editor with an eye-soothi
 - Offline autosave via localStorage with debounced writes
 - Lightweight, memory-safe architecture with dynamic code splitting
 
+## Screenshots
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/b8956026-c351-43a1-8551-28b7f16ba20c" width="840" />
+</p>
+
 ## Tech Stack
 
 - React 19
